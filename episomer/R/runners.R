@@ -538,6 +538,48 @@ rscript_exe_for_schtasks <- function() {
   if (grepl(" ", short, fixed = TRUE)) shQuote(short, type = "cmd") else short
 }
 
+# Guard against Windows schtasks /TR truncation (253 characters, see register_runner_task()).
+#
+# taskscheduleR::taskscheduler_create() builds
+#   cmd /c <Rexe> <rscript_options> "<rscript>" <rscript_args> >> "<log>" 2>&1
+# and warns only above 260 characters, whereas schtasks silently truncates /TR at 253
+# characters (dropping the trailing "2>&1" redirection so cmd.exe exits 1 without creating the
+# log). Because conf$data_dir appears three times in that command (script, argument, log),
+# shortening the data directory by k characters reduces the command length by 3 * k characters.
+stop_if_schtasks_command_too_long <- function(
+  rscript,
+  rscript_args,
+  rexe = rscript_exe_for_schtasks(),
+  data_dir = conf$data_dir,
+  limit = 253L
+) {
+  task <- sprintf(
+    "cmd /c %s %s %s %s >> %s 2>&1",
+    rexe,
+    "",
+    shQuote(rscript, type = "cmd"),
+    paste(rscript_args, collapse = " "),
+    shQuote(sprintf("%s.log", tools::file_path_sans_ext(rscript)), type = "cmd")
+  )
+  cmd_len <- nchar(task)
+  if (cmd_len > limit) {
+    remove_chars <- as.integer(ceiling((cmd_len - limit) / 3L))
+    stop(sprintf(
+      paste0(
+        "The Windows scheduled task command is %d characters long, exceeding the ",
+        "schtasks limit of %d characters. Please shorten the data directory path '%s' ",
+        "by at least %d character%s."
+      ),
+      cmd_len,
+      limit,
+      data_dir,
+      remove_chars,
+      if (remove_chars == 1L) "" else "s"
+    ))
+  }
+  invisible(cmd_len)
+}
+
 # Path of the Rscript executable to hand to system2().
 #
 # "Rscript" off the PATH is what this used, and it is right on every supported Linux image. On
@@ -645,6 +687,12 @@ register_runner_task <- function(
   if (.Platform$OS.type == "windows" && !run_attached) {
     # testing if taskscheduleR can be loaded
     if (requireNamespace("taskscheduleR", quietly = TRUE)) {
+      rexe <- rscript_exe_for_schtasks()
+      stop_if_schtasks_command_too_long(
+        rscript = script,
+        rscript_args = rscript_args,
+        rexe = rexe
+      )
       # Registering the task as a schedule task using taskscheduleR
       # Note that the date format is being guess using %DATE% shell variable
       # This value can be overridden by conf$fore_date_format setting
@@ -657,7 +705,7 @@ register_runner_task <- function(
         taskname,
         rscript = script,
         rscript_args = rscript_args,
-        Rexe = rscript_exe_for_schtasks(),
+        Rexe = rexe,
         schedule = "HOUR",
         startdate = if (conf$force_date_format == "") {
           tail(strsplit(shell("echo %DATE%", intern = TRUE), " ")[[1]], 1)
