@@ -441,3 +441,131 @@ test_that("rscript_exe_attached() names an executable system2 can run", {
   expect_true(nchar(exe) > 0)
   if (.Platform$OS.type != "windows") expect_identical(exe, "Rscript")
 })
+
+# --------------------------------------------------------------------------------------------------
+# Windows schtasks silently truncates /TR at 253 characters, dropping the trailing "2>&1"
+# redirection so scheduled tasks fail to start without creating a log file.
+
+test_that("stop_if_schtasks_command_too_long() enforces the 253-character schtasks limit", {
+  # Fixed overhead for cmd /c <rexe>  "<dir>/jobs/fs.R" "<dir>" >> "<dir>/jobs/fs.log" 2>&1:
+  # 7 ("cmd /c ") + 2 ("  ") + 12 ('""/jobs/fs.R') + 3 (' ""') + 18 (' >> ""/jobs/fs.log') + 5 (" 2>&1")
+  # = 47 + nchar(rexe) + 3 * nchar(data_dir).
+  data_dir <- paste0("C:/epi/", paste(rep("a", 50L), collapse = ""))
+  script <- paste(file.path(data_dir, "jobs"), "fs.R", sep = "/")
+  rscript_args <- paste0('"', data_dir, '"')
+  # Choose rexe length so total command length is exactly 253:
+  # 47 + 3 * 57 = 218 -> need 35 chars in rexe.
+  rexe_253 <- paste0("C:/R/", paste(rep("x", 18L), collapse = ""), "/Rscript.exe")
+  expect_identical(nchar(rexe_253), 35L)
+
+  expect_identical(
+    stop_if_schtasks_command_too_long(
+      rscript = script,
+      rscript_args = rscript_args,
+      rexe = rexe_253,
+      data_dir = data_dir
+    ),
+    253L
+  )
+
+  # 254 characters (1 over the limit): requires removing at least 1 character from data_dir
+  rexe_254 <- paste0(rexe_253, "x")
+  expect_error(
+    stop_if_schtasks_command_too_long(
+      rscript = script,
+      rscript_args = rscript_args,
+      rexe = rexe_254,
+      data_dir = data_dir
+    ),
+    regexp = paste0("254.*253.*", data_dir, ".*at least 1 character([^s]|$)")
+  )
+
+  # 257 characters (4 over the limit): removing 1 char from data_dir only saves 3 chars, so needs 2
+  rexe_257 <- paste0(rexe_253, "xxxx")
+  expect_error(
+    stop_if_schtasks_command_too_long(
+      rscript = script,
+      rscript_args = rscript_args,
+      rexe = rexe_257,
+      data_dir = data_dir
+    ),
+    regexp = paste0("257.*253.*", data_dir, ".*at least 2 characters")
+  )
+})
+
+test_that("register_runner_task() stops before taskscheduler_create() when command exceeds 253 chars", {
+  skip_on_os(c("mac", "linux", "solaris"))
+  skip_if_not_installed("taskscheduleR")
+
+  base_dir <- local_lease_conf(force_date_format = "%d/%m/%Y")
+  long_dir <- file.path(
+    base_dir,
+    paste(rep("long_epi_home_segment", 5L), collapse = "_")
+  )
+  dir.create(long_dir, recursive = TRUE, showWarnings = FALSE)
+  conf$data_dir <- normalizePath(long_dir, winslash = "/")
+
+  created <- FALSE
+  local_mocked_bindings(
+    stop_if_no_config = function(...) invisible(NULL),
+    rscript_exe_for_schtasks = function() "C:/R/Rscript.exe",
+    .package = "episomer"
+  )
+  local_mocked_bindings(
+    taskscheduler_create = function(...) {
+      created <<- TRUE
+      invisible(0)
+    },
+    taskscheduler_runnow = function(...) invisible(0),
+    .package = "taskscheduleR"
+  )
+
+  expect_error(
+    register_runner_task("fs"),
+    regexp = "exceeding the schtasks limit of 253 characters"
+  )
+  expect_false(created)
+})
+
+test_that("register_runner_task() registers scheduled task when command fits within 253 chars", {
+  skip_on_os(c("mac", "linux", "solaris"))
+  skip_if_not_installed("taskscheduleR")
+
+  local_lease_conf(force_date_format = "%d/%m/%Y")
+  conf$data_dir <- "C:/epi"
+
+  got_create <- NULL
+  ran_now <- NULL
+  local_mocked_bindings(
+    dir.create = function(...) invisible(TRUE),
+    file.copy = function(...) TRUE,
+    .package = "base"
+  )
+  local_mocked_bindings(
+    stop_if_no_config = function(...) invisible(NULL),
+    rscript_exe_for_schtasks = function() "C:/R/Rscript.exe",
+    .package = "episomer"
+  )
+  local_mocked_bindings(
+    taskscheduler_create = function(taskname, rscript, rscript_args, Rexe, ...) {
+      got_create <<- list(
+        taskname = taskname,
+        rscript = rscript,
+        rscript_args = rscript_args,
+        Rexe = Rexe
+      )
+      invisible(0)
+    },
+    taskscheduler_runnow = function(taskname) {
+      ran_now <<- taskname
+      invisible(0)
+    },
+    .package = "taskscheduleR"
+  )
+
+  suppressMessages(register_runner_task("fs"))
+
+  expect_identical(got_create$taskname, "episomer_fs_loop")
+  expect_identical(ran_now, "episomer_fs_loop")
+  expect_identical(got_create$Rexe, "C:/R/Rscript.exe")
+})
